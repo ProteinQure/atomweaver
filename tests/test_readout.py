@@ -121,3 +121,39 @@ def test_labels_follow_residue_order_and_insertion_codes(tmp_path):
             assert after[20:-2] == before[20:].encode()
         else:
             assert after == (before + "\r\n").encode()
+
+
+def test_count_gate_blocks_near_empty_to_big():
+    """A near-empty position cannot read out as a big residue; populated positions are untouched."""
+    ne, big = apply_hybrid_readout.COUNT_NEAREMPTY, apply_hybrid_readout.COUNT_BIG
+    class_sc = np.array([0.0, 1.0, float(big)])  # e.g. GLY (0 atoms), ALA (1), and a big residue
+    P = np.array([[0.1, 0.2, 0.7], [0.1, 0.2, 0.7]])
+    P_in = P.copy()
+    gen = np.array([ne, big + 5])  # position 0 is near-empty (gated); position 1 is well-populated
+    out = apply_hybrid_readout.apply_count_gate(P, class_sc, gen)
+    assert out[0, 2] == 0.0  # the big residue is zeroed at the near-empty position
+    assert out[0].argmax() != 2  # ... so it can never be argmax'd there
+    assert np.isclose(out[0].sum(), 1.0)  # the row is renormalized
+    np.testing.assert_allclose(out[1], P_in[1])  # the well-populated position is unchanged
+    np.testing.assert_array_equal(P, P_in)  # the input distribution is not mutated in place
+
+
+def test_count_gate_leaves_moderate_undercount_alone():
+    """A position above the near-empty threshold keeps its big-residue mass (only near-empty is gated)."""
+    big = apply_hybrid_readout.COUNT_BIG
+    class_sc = np.array([0.0, float(big)])
+    P = np.array([[0.3, 0.7]])
+    gen = np.array([apply_hybrid_readout.COUNT_NEAREMPTY + 1])  # just above near-empty -> not gated
+    np.testing.assert_allclose(apply_hybrid_readout.apply_count_gate(P, class_sc, gen)[0], P[0])
+
+
+def test_count_gate_fully_gated_row_falls_back_to_small():
+    """If all mass sat on big residues at a near-empty site, fall back to small classes, not zeros."""
+    big = apply_hybrid_readout.COUNT_BIG
+    class_sc = np.array([0.0, float(big), float(big + 2)])  # one small (GLY-like) + two big
+    P = np.array([[0.0, 0.4, 0.6]])  # near-empty row with ALL mass on big residues
+    gen = np.array([apply_hybrid_readout.COUNT_NEAREMPTY])
+    out = apply_hybrid_readout.apply_count_gate(P, class_sc, gen)
+    assert np.isclose(out[0].sum(), 1.0)  # still a valid distribution (not all-zero)
+    assert out[0, 1] == 0.0 and out[0, 2] == 0.0  # big residues zeroed
+    assert out[0].argmax() == 0  # reads out the small residue instead
