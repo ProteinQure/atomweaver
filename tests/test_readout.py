@@ -147,13 +147,15 @@ def test_count_gate_leaves_moderate_undercount_alone():
     np.testing.assert_allclose(apply_hybrid_readout.apply_count_gate(P, class_sc, gen)[0], P[0])
 
 
-def test_count_gate_fully_gated_row_falls_back_to_small():
-    """If all mass sat on big residues at a near-empty site, fall back to small classes, not zeros."""
+def test_count_gate_fully_gated_row_falls_back_to_count_match():
+    """If all mass sat on big residues at a near-empty site, fall back to the small class whose atom
+    count best matches what was generated (count-consistent), not an arbitrary/uniform pick."""
     big = apply_hybrid_readout.COUNT_BIG
-    class_sc = np.array([0.0, float(big), float(big + 2)])  # one small (GLY-like) + two big
-    P = np.array([[0.0, 0.4, 0.6]])  # near-empty row with ALL mass on big residues
-    gen = np.array([apply_hybrid_readout.COUNT_NEAREMPTY])
-    out = apply_hybrid_readout.apply_count_gate(P, class_sc, gen)
-    assert np.isclose(out[0].sum(), 1.0)  # still a valid distribution (not all-zero)
-    assert out[0, 1] == 0.0 and out[0, 2] == 0.0  # big residues zeroed
-    assert out[0].argmax() == 0  # reads out the small residue instead
+    class_sc = np.array([0.0, 1.0, float(big), float(big + 2)])  # GLY(0 sc atoms), ALA(1), two big
+    P = np.array([[0.0, 0.0, 0.4, 0.6]])  # near-empty row, all mass on big residues
+    out1 = apply_hybrid_readout.apply_count_gate(P, class_sc, np.array([1.0]))  # 1 atom -> ALA
+    assert np.isclose(out1[0].sum(), 1.0)
+    assert out1[0, 2] == 0.0 and out1[0, 3] == 0.0  # big residues zeroed
+    assert out1[0].argmax() == 1  # ALA (count 1) preferred over GLY (count 0) for a 1-atom cloud
+    out0 = apply_hybrid_readout.apply_count_gate(P, class_sc, np.array([0.0]))  # 0 atoms -> GLY
+    assert out0[0].argmax() == 0  # GLY (count 0) preferred for a 0-atom cloud

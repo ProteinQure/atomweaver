@@ -88,20 +88,30 @@ def apply_count_gate(P, class_sc, gen):
     per-class sidechain heavy-atom count (``num_atoms - 4``, so classes absent from the ref-DB that are
     passed as -1 are never "big"); ``gen`` is the per-position generated sidechain-atom count.
 
-    If zeroing the big classes would empty a row (its mass sat entirely on big residues), that row
-    falls back to a uniform distribution over the allowed small classes, so the output is always a
-    valid per-row distribution. Returns a new array; ``P`` is not modified in place.
+    If zeroing the big classes would empty a row (its mass sat entirely on big residues, so no
+    distributional signal survives among the small classes), that row falls back to the allowed small
+    class(es) whose heavy-atom count best matches what the cloud actually generated (``|class_sc - gen|``
+    minimal) -- the same count-consistency the gate enforces (0 atoms -> a 0-atom residue, 1 -> a
+    1-atom residue), not an arbitrary pick. The output is always a valid per-row distribution. Returns
+    a new array; ``P`` is not modified in place.
     """
     P = np.array(P, dtype=float, copy=True)
-    near_empty = np.asarray(gen, dtype=float).reshape(-1) <= COUNT_NEAREMPTY
-    big = np.asarray(class_sc) >= COUNT_BIG
+    gen = np.asarray(gen, dtype=float).reshape(-1)
+    class_sc = np.asarray(class_sc, dtype=float)
+    near_empty = gen <= COUNT_NEAREMPTY
+    big = class_sc >= COUNT_BIG
     P[np.ix_(near_empty, big)] = 0.0
     row = P.sum(1, keepdims=True)
     emptied = row.reshape(-1) == 0  # a gated row whose mass sat entirely on big residues
-    if emptied.any() and (~big).any():
-        P[emptied] = (~big).astype(float)  # fall back to uniform over the allowed small classes
+    small = (class_sc >= 0) & ~big  # real small residues (exclude big and DB-absent -1 sentinels)
+    if emptied.any() and small.any():
+        # No signal survives among the small classes here, so prefer the one(s) whose atom count is
+        # closest to the few atoms generated at that position.
+        dist = np.where(small, np.abs(class_sc[None, :] - gen[:, None]), np.inf)  # [L, C]
+        for p in np.nonzero(emptied)[0]:
+            P[p] = (dist[p] == dist[p].min()).astype(float)  # mass on the closest-count small class(es)
         row = P.sum(1, keepdims=True)
-    row[row == 0] = 1.0  # last-resort guard (no small classes at all); unreachable for real vocabs
+    row[row == 0] = 1.0  # last-resort guard (no real small class at all); unreachable for real vocabs
     return P / row
 
 
