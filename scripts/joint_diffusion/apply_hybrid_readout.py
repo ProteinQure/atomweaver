@@ -71,6 +71,50 @@ VOCABS = {
 DEF_VOCAB = "full300"
 ELMAP = {"C": 1, "N": 2, "O": 3, "S": 4}  # sidechain char -> DB element index (+1); default 4=X
 BB_EL = [1, 0, 0, 2]
+# Read-time count gate thresholds (always on): near-empty = <= COUNT_NEAREMPTY generated sidechain
+# heavy atoms; big = >= COUNT_BIG sidechain heavy atoms. See apply_count_gate.
+COUNT_NEAREMPTY = 1
+COUNT_BIG = 3
+
+
+def apply_count_gate(P, class_sc, gen):
+    """Read-time count gate on a final ``[L, C]`` hybrid (NDM/geometric) read-out distribution.
+
+    A position whose atom cloud generated ``<= COUNT_NEAREMPTY`` sidechain heavy atoms cannot be read
+    out as a residue with ``>= COUNT_BIG`` sidechain heavy atoms: those classes are zeroed and each row
+    is renormalized. This forbids ONLY "near-empty -> big" fabrication (overcount and moderate
+    undercount are left untouched), the failure where a correctly near-empty atom cloud has too few
+    atom-atom distances to discriminate and so spuriously matches large residues. ``class_sc`` is the
+    per-class sidechain heavy-atom count (``num_atoms - 4``, so classes absent from the ref-DB that are
+    passed as -1 are never "big"); ``gen`` is the per-position generated sidechain-atom count.
+
+    If zeroing the big classes would empty a row (its mass sat entirely on big residues, so no
+    distributional signal survives among the small classes), that row falls back to the allowed small
+    class(es) whose heavy-atom count best matches what the cloud actually generated (``|class_sc - gen|``
+    minimal) -- the same count-consistency the gate enforces (0 atoms -> a 0-atom residue, 1 -> a
+    1-atom residue), not an arbitrary pick. The output is always a valid per-row distribution. Returns
+    a new array; ``P`` is not modified in place.
+    """
+    P = np.array(P, dtype=float, copy=True)
+    gen = np.asarray(gen, dtype=float).reshape(-1)
+    class_sc = np.asarray(class_sc, dtype=float)
+    near_empty = gen <= COUNT_NEAREMPTY
+    big = class_sc >= COUNT_BIG
+    P[np.ix_(near_empty, big)] = 0.0
+    row = P.sum(1, keepdims=True)
+    emptied = row.reshape(-1) == 0  # a gated row whose mass sat entirely on big residues
+    small = (class_sc >= 0) & ~big  # real small residues (exclude big and DB-absent -1 sentinels)
+    if emptied.any() and small.any():
+        # No signal survives among the small classes here, so prefer the one(s) whose atom count is
+        # closest to the few atoms generated at that position.
+        dist = np.where(small, np.abs(class_sc[None, :] - gen[:, None]), np.inf)  # [L, C]
+        for p in np.nonzero(emptied)[0]:
+            P[p] = (dist[p] == dist[p].min()).astype(float)  # mass on the closest-count small class(es)
+        row = P.sum(1, keepdims=True)
+    row[row == 0] = 1.0  # last-resort guard (no real small class at all); unreachable for real vocabs
+    return P / row
+
+
 CANON = {
     "ALA",
     "ARG",
@@ -313,6 +357,7 @@ def main(
         )
 
     NDM = ndm_col = num_types = representable = None
+    class_sc = None  # per-Learned-class sidechain heavy-atom count, for the read-time count gate
     if need_ndm:
         library = ReferenceLibrary.load(ref_db)
         NDM = library.matcher(
@@ -326,6 +371,10 @@ def main(
         num_types = len(library.data["metadata"])
         # candidate col in the DB type space per Learned class (-1 => not in DB; NDM score = -inf there)
         ndm_col = np.array([ccd_to_idx.get(c, -1) for c in classes], dtype=np.int64)
+        # per-Learned-class sidechain heavy-atom count for the read-time count gate: num_atoms counts all
+        # heavy atoms including the 4 backbone (N, CA, C, O), so -4 is sidechain-only, matching gen.
+        meta = library.data["metadata"]
+        class_sc = np.array([(meta[j]["num_atoms"] - 4) if j >= 0 else -1 for j in ndm_col], dtype=float)
         # A class absent from the ref-DB scores -inf under NDM, so the blend can never call it.
         missing = [c for c, j in zip(classes, ndm_col, strict=True) if j < 0]
         if missing:
@@ -380,6 +429,12 @@ def main(
         pL = np.asarray(clf.predict_proba(F), dtype=np.float64)  # [L, len(classes)]
 
         P = H.apply_preset(pL, sN, is_canon, pr)  # [L, C] normalized distribution
+        if class_sc is not None:
+            # Read-time count gate: a near-empty cloud cannot be read out as a big residue.
+            P = apply_count_gate(P, class_sc, sm.sum(-1))
+            n_gated = int((np.asarray(sm.sum(-1)).reshape(-1) <= COUNT_NEAREMPTY).sum())
+            if n_gated:
+                typer.echo(f"[apply_hybrid_readout] {name}: count gate applied at {n_gated} near-empty site(s)")
         rs = P.sum(1)
         assert np.allclose(rs, 1.0, atol=1e-5), f"{name} rows not normalized: {rs.min()},{rs.max()}"
 
